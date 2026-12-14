@@ -49,6 +49,7 @@ from oan_auth_service.api.v1.auth import (
 	set_login_email,
 )
 from oan_auth_service.config import settings
+from oan_auth_service.setup.install import CENTRAL_ADMIN_ROLE
 
 route = prefixed("/api/v1/admin")
 
@@ -1084,7 +1085,7 @@ def update_role(role: str, disabled: bool):
 	"/roles/<role>",
 	methods=("DELETE",),
 	summary="Admin: delete a role",
-	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused. A role that no longer exists in Frappe is still removed from the Keycloak client, so deleting twice is safe.",
+	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused. The OAN Administrator role cannot be deleted. A role that no longer exists in Frappe is still removed from the Keycloak client, so deleting twice is safe.",
 )
 @validate_request(RoleNameSchema)
 @handle_api_errors
@@ -1094,6 +1095,9 @@ def delete_role(role: str):
 	role = role.strip()
 	if role in _RESERVED_ROLES:
 		frappe.throw(_("Role '{0}' is not managed by this service.").format(role), frappe.PermissionError)
+	if role == CENTRAL_ADMIN_ROLE:
+		# It authorizes `/v1/admin/*` itself, so deleting it would lock every administrator out.
+		frappe.throw(_("Role '{0}' cannot be deleted.").format(role), frappe.PermissionError)
 	existed = frappe.db.exists("Role", role)
 	if existed:
 		role = _scoped_role(role)
