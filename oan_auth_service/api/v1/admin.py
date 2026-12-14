@@ -1084,33 +1084,43 @@ def update_role(role: str, disabled: bool):
 	"/roles/<role>",
 	methods=("DELETE",),
 	summary="Admin: delete a role",
-	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused.",
+	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused. A role that no longer exists in Frappe is still removed from the Keycloak client, so deleting twice is safe.",
 )
 @validate_request(RoleNameSchema)
 @handle_api_errors
 @require_rule("Role", "delete")
 @_retry_on_conflict
 def delete_role(role: str):
-	role = _scoped_role(role)
-	if not frappe.db.get_value("Role", role, "is_custom"):
-		frappe.throw(_("Only roles created through this API can be deleted."), frappe.PermissionError)
-	if held := frappe.db.count("Has Role", {"parenttype": "User", "role": role}):
-		frappe.throw(
-			_("Role '{0}' is held by {1} user(s); revoke it first.").format(role, held),
-			frappe.ValidationError,
-		)
-	# Frappe refuses to delete a role that Custom DocPerm rows still link to. They go in this transaction, so the
-	# caller needs no request per rule and a failure leaves the role and its rules as they were.
-	doctypes = set()
-	for row in frappe.get_all("Custom DocPerm", {"role": role}, ["name", "parent"]):
-		frappe.delete_doc("Custom DocPerm", row.name, ignore_permissions=True, force=True)
-		doctypes.add(row.parent)
-	frappe.delete_doc("Role", role, ignore_permissions=True)
-	for doctype in doctypes:
-		frappe.db.after_commit.add(lambda doctype=doctype: frappe.clear_cache(doctype=doctype))
+	role = role.strip()
+	if role in _RESERVED_ROLES:
+		frappe.throw(_("Role '{0}' is not managed by this service.").format(role), frappe.PermissionError)
+	existed = frappe.db.exists("Role", role)
+	if existed:
+		role = _scoped_role(role)
+		if not frappe.db.get_value("Role", role, "is_custom"):
+			frappe.throw(_("Only roles created through this API can be deleted."), frappe.PermissionError)
+		if held := frappe.db.count("Has Role", {"parenttype": "User", "role": role}):
+			frappe.throw(
+				_("Role '{0}' is held by {1} user(s); revoke it first.").format(role, held),
+				frappe.ValidationError,
+			)
+		# Frappe refuses to delete a role that Custom DocPerm rows still link to. They go in this transaction, so the
+		# caller needs no request per rule and a failure leaves the role and its rules as they were.
+		doctypes = set()
+		for row in frappe.get_all("Custom DocPerm", {"role": role}, ["name", "parent"]):
+			frappe.delete_doc("Custom DocPerm", row.name, ignore_permissions=True, force=True)
+			doctypes.add(row.parent)
+		frappe.delete_doc("Role", role, ignore_permissions=True)
+		for doctype in doctypes:
+			frappe.db.after_commit.add(lambda doctype=doctype: frappe.clear_cache(doctype=doctype))
+	# A role Frappe no longer has is removed from the Keycloak client all the same (a missing one is fine there), so a
+	# retry cleans up after a half-finished delete.
 	keycloak = keycloak_roles.sync_role(role, delete=True)
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
-	return success_response(data={"role": role, "keycloak": keycloak}, message=_("Role deleted"))
+	return success_response(
+		data={"role": role, "keycloak": keycloak},
+		message=_("Role deleted") if existed else _("Role already deleted; removed from Keycloak"),
+	)
 
 
 # ---------------------------------------------------------------------------
